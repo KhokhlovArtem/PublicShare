@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_URL="https://raw.githubusercontent.com/USER/REPO/main"
+REPO_URL="https://raw.githubusercontent.com/KhokhlovArtem/PublicShare/main"
 
 sudo apt-get update
 sudo DEBIAN_FRONTEND=noninteractive apt-get upgrade -y
