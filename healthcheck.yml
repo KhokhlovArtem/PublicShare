@@ -1,0 +1,33 @@
+---
+- name: Check server health
+  hosts: all
+  gather_facts: true
+
+  tasks:
+    - name: Show system information
+      ansible.builtin.debug:
+        msg:
+          - "Host: {{ ansible_hostname }}"
+          - "OS: {{ ansible_distribution }} {{ ansible_distribution_version }}"
+          - "Uptime: {{ ansible_uptime_seconds }} seconds"
+          - "Memory: {{ ansible_memtotal_mb }} MB"
+
+    - name: Show disk usage
+      ansible.builtin.command: df -h
+      changed_when: false
+      register: disk_usage
+
+    - name: Print disk usage
+      ansible.builtin.debug:
+        var: disk_usage.stdout_lines
+
+    - name: Check whether reboot is required
+      ansible.builtin.stat:
+        path: /var/run/reboot-required
+      register: reboot_required
+
+    - name: Report reboot status
+      ansible.builtin.debug:
+        msg: >-
+          {{ 'Reboot required' if reboot_required.stat.exists
+             else 'Reboot not required' }}
