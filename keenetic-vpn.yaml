@@ -1,0 +1,127 @@
+---
+- name: WireGuard VPS для Keenetic
+  hosts: localhost
+  connection: local
+  become: true
+  vars_prompt:
+    - name: endpoint_ip
+      prompt: "Публичный IPv4 MikroTik"
+      private: false
+    - name: vps_private_key
+      prompt: "Приватный ключ VPS из конфигурации Keenetic"
+      private: true
+    - name: keenetic_public_key
+      prompt: "Публичный ключ WireGuard сервера Keenetic"
+      private: false
+    - name: preshared_key
+      prompt: "PresharedKey, если есть (иначе Enter)"
+      private: true
+      default: ""
+  vars:
+    wg_interface: wgknvps
+    wan_interface: net0
+    lan_subnet: 192.168.1.0/24
+    wg_address: 172.16.6.2/24
+    keenetic_wg_ip: 172.16.6.1/32
+    wg_port: 51820
+  tasks:
+    - name: Проверить входные данные
+      ansible.builtin.assert:
+        that:
+          - endpoint_ip | length > 0
+          - vps_private_key | length == 44
+          - keenetic_public_key | length == 44
+          - preshared_key | length == 0 or preshared_key | length == 44
+        fail_msg: "Проверьте адрес MikroTik и ключи WireGuard."
+      no_log: true
+
+    - name: Проверить наличие файла конфигурации
+      ansible.builtin.stat:
+        path: "/etc/wireguard/{{ wg_interface }}.conf"
+      register: existing_config
+
+    - name: Проверить принадлежность существующего файла
+      ansible.builtin.command:
+        argv: [grep, -q, '^# Managed by Keenetic VPS playbook$', "/etc/wireguard/{{ wg_interface }}.conf"]
+      register: config_owner
+      changed_when: false
+      failed_when: false
+      when: existing_config.stat.exists
+
+    - name: Не перезаписывать чужую конфигурацию
+      ansible.builtin.assert:
+        that: not existing_config.stat.exists or config_owner.rc == 0
+        fail_msg: "Файл конфигурации уже существует и не принадлежит этому playbook."
+
+    - name: Проверить существующий маршрут в локальную сеть
+      ansible.builtin.command:
+        argv: [ip, -4, route, show, exact, "{{ lan_subnet }}"]
+      register: lan_route
+      changed_when: false
+
+    - name: Остановиться при конфликте маршрута
+      ansible.builtin.assert:
+        that: lan_route.stdout | length == 0 or ('dev ' ~ wg_interface) in lan_route.stdout
+        fail_msg: "Маршрут в сеть Keenetic уже существует через другой интерфейс: {{ lan_route.stdout }}"
+
+    - name: Установить WireGuard и iptables
+      ansible.builtin.apt:
+        name: [wireguard, iptables]
+        state: present
+        update_cache: true
+
+    - name: Включить маршрутизацию IPv4 после перезагрузки
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/90-keenetic-vps-forward.conf
+        content: "net.ipv4.ip_forward=1\n"
+        owner: root
+        group: root
+        mode: '0644'
+
+    - name: Включить маршрутизацию IPv4 сейчас
+      ansible.builtin.command:
+        argv: [sysctl, -w, net.ipv4.ip_forward=1]
+      changed_when: false
+
+    - name: Записать конфигурацию WireGuard
+      ansible.builtin.copy:
+        dest: "/etc/wireguard/{{ wg_interface }}.conf"
+        owner: root
+        group: root
+        mode: '0600'
+        content: |
+          # Managed by Keenetic VPS playbook
+          [Interface]
+          Address = {{ wg_address }}
+          PrivateKey = {{ vps_private_key }}
+          PostUp = iptables -A FORWARD -i %i -o {{ wan_interface }} -s {{ lan_subnet }} -j ACCEPT
+          PostUp = iptables -A FORWARD -i {{ wan_interface }} -o %i -d {{ lan_subnet }} -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+          PostUp = iptables -t nat -A POSTROUTING -o {{ wan_interface }} -s {{ lan_subnet }} -j MASQUERADE
+          PreDown = iptables -D FORWARD -i %i -o {{ wan_interface }} -s {{ lan_subnet }} -j ACCEPT
+          PreDown = iptables -D FORWARD -i {{ wan_interface }} -o %i -d {{ lan_subnet }} -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+          PreDown = iptables -t nat -D POSTROUTING -o {{ wan_interface }} -s {{ lan_subnet }} -j MASQUERADE
+
+          [Peer]
+          PublicKey = {{ keenetic_public_key }}
+          Endpoint = {{ endpoint_ip }}:{{ wg_port }}
+          AllowedIPs = {{ keenetic_wg_ip }}, {{ lan_subnet }}
+          {% if preshared_key | length > 0 %}
+          PresharedKey = {{ preshared_key }}
+          {% endif %}
+      no_log: true
+      notify: Перезапустить WireGuard
+
+    - name: Применить изменённую конфигурацию
+      ansible.builtin.meta: flush_handlers
+
+    - name: Включить автозапуск WireGuard
+      ansible.builtin.systemd:
+        name: "wg-quick@{{ wg_interface }}"
+        enabled: true
+        state: started
+
+  handlers:
+    - name: Перезапустить WireGuard
+      ansible.builtin.systemd:
+        name: "wg-quick@{{ wg_interface }}"
+        state: restarted
