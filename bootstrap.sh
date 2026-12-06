@@ -14,3 +14,10 @@ curl -fsSL "$REPO_URL/healthcheck.yml" -o "$tmp_dir/healthcheck.yml"
 ansible-playbook -i localhost, -c local \
   -e ansible_python_interpreter=/usr/bin/python3 \
   "$tmp_dir/healthcheck.yml"
+
+if [ -f /var/run/reboot-required ]; then
+  echo "Требуется перезагрузка. Перезагружаем сервер..."
+  sudo reboot
+else
+  echo "Перезагрузка не требуется."
+fi
