@@ -7,10 +7,10 @@
     - name: Show system information
       ansible.builtin.debug:
         msg:
-          - "Host: {{ ansible_hostname }}"
-          - "OS: {{ ansible_distribution }} {{ ansible_distribution_version }}"
-          - "Uptime: {{ ansible_uptime_seconds }} seconds"
-          - "Memory: {{ ansible_memtotal_mb }} MB"
+          - "Host: {{ ansible_facts['hostname'] }}"
+          - "OS: {{ ansible_facts['distribution'] }} {{ ansible_facts['distribution_version'] }}"
+          - "Uptime: {{ ansible_facts['uptime_seconds'] }} seconds"
+          - "Memory: {{ ansible_facts['memtotal_mb'] }} MB"
 
     - name: Show disk usage
       ansible.builtin.command: df -h
