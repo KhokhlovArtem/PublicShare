@@ -11,4 +11,6 @@ tmp_dir="$(mktemp -d)"
 trap 'rm -rf "$tmp_dir"' EXIT
 
 curl -fsSL "$REPO_URL/healthcheck.yml" -o "$tmp_dir/healthcheck.yml"
-ansible-playbook -i localhost, -c local "$tmp_dir/healthcheck.yml"
+ansible-playbook -i localhost, -c local \
+  -e ansible_python_interpreter=/usr/bin/python3 \
+  "$tmp_dir/healthcheck.yml"
