@@ -1,0 +1,58 @@
+name: Repository checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Lint scripts and playbooks
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install linters
+        run: |
+          python3 -m pip install ansible-lint ruff
+          sudo apt-get update
+          sudo apt-get install -y shellcheck
+
+      - name: Check Python
+        run: ruff check .
+
+      - name: Check shell scripts
+        shell: bash
+        run: |
+          mapfile -d '' scripts < <(find . -type f -name '*.sh' -print0)
+          if ((${#scripts[@]})); then
+            shellcheck "${scripts[@]}"
+          else
+            echo "No shell scripts found."
+          fi
+
+      - name: Check Ansible playbooks
+        shell: bash
+        run: |
+          playbooks=()
+
+          if [[ -f healthcheck.yml ]]; then
+            playbooks+=(healthcheck.yml)
+          fi
+
+          if [[ -d tool ]]; then
+            while IFS= read -r -d '' file; do
+              playbooks+=("$file")
+            done < <(find tool -type f \( -name '*.yml' -o -name '*.yaml' \) -print0)
+          fi
+
+          if ((${#playbooks[@]})); then
+            ansible-lint "${playbooks[@]}"
+          else
+            echo "No Ansible playbooks found."
+          fi
