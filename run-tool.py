@@ -6,6 +6,7 @@ import sys
 import tempfile
 import urllib.error
 import urllib.request
+import readline
 from pathlib import Path
 from urllib.parse import quote
 
@@ -46,16 +47,29 @@ try:
     if not playbooks:
         sys.exit("В каталоге tool нет файлов .yml или .yaml.")
 
+    names = [item["name"] for item in playbooks]
+
     print("Доступные playbook-файлы:")
-    for number, item in enumerate(playbooks, start=1):
-        print(f"  {number}. {item['name']}")
+    for name in names:
+        print(f"  - {name}")
 
-    choice = input("\nВведите номер файла: ").strip()
+    def complete(text, state):
+        matches = [name for name in names if name.startswith(text)]
+        return matches[state] if state < len(matches) else None
 
-    if not choice.isdigit() or not 1 <= int(choice) <= len(playbooks):
-        sys.exit("Некорректный номер.")
+    readline.set_completer(complete)
+    readline.set_completer_delims("")
+    readline.parse_and_bind("tab: complete")
 
-    selected = playbooks[int(choice) - 1]
+    choice = input("\nВведите имя файла (Tab — автодополнение): ").strip()
+
+    selected = next(
+        (item for item in playbooks if item["name"] == choice),
+        None,
+    )
+
+    if selected is None:
+        sys.exit("Файл не найден в каталоге tool.")
     print(f"\nЗапуск: {selected['name']}\n", flush=True)
 
     with tempfile.TemporaryDirectory() as temp_dir:
