@@ -10,8 +10,8 @@ from pathlib import Path
 from urllib.parse import quote
 
 # Укажите владельца репозитория, его название и ветку.
-OWNER = "USER"
-REPO = "REPO"
+OWNER = "KhokhlovArtem"
+REPO = "PublicShare"
 BRANCH = "main"
 
 api_url = (
