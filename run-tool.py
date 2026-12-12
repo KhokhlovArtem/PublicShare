@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 
 import json
+import readline
 import subprocess
 import sys
 import tempfile
 import urllib.error
 import urllib.request
-import readline
 from pathlib import Path
 from urllib.parse import quote
 
