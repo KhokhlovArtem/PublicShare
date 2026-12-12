@@ -1,0 +1,250 @@
+---
+# Local only. Uses an existing SSH key. No commands or file changes on the VPS.
+- name: Настроить постоянный SSH SOCKS5 на сервере Zabbix
+  hosts: localhost
+  connection: local
+  gather_facts: true
+
+  vars_prompt:
+    - name: ssh_host
+      prompt: "IPv4 или DNS-имя VPS"
+      private: false
+    - name: ssh_user
+      prompt: "Существующий пользователь SSH на VPS"
+      default: "root"
+      private: false
+    - name: ssh_port
+      prompt: "Порт SSH"
+      default: "22"
+      private: false
+    - name: ssh_key
+      prompt: "Путь к существующему приватному ключу на сервере Zabbix"
+      default: "/root/.ssh/id_ed25519"
+      private: false
+    - name: socks_port
+      prompt: "Локальный порт SOCKS5 на сервере Zabbix"
+      default: "1081"
+      private: false
+
+  vars:
+    tunnel_unit: zabbix-ssh-proxy.service
+    tunnel_file: "/etc/systemd/system/{{ tunnel_unit }}"
+    local_bind: "127.0.0.1:{{ socks_port }}"
+    destination: "{{ ssh_user }}@{{ ssh_host }}"
+    ssh_args:
+      - /usr/bin/ssh
+      - -F
+      - /dev/null
+      - -NT
+      - -oBatchMode=yes
+      - -oIdentitiesOnly=yes
+      - -oIdentityAgent=none
+      - -oStrictHostKeyChecking=yes
+      - -oUserKnownHostsFile=/root/.ssh/known_hosts
+      - -oUpdateHostKeys=no
+      - -oExitOnForwardFailure=yes
+      - -oConnectTimeout=10
+      - -oServerAliveInterval=20
+      - -oServerAliveCountMax=3
+      - -i
+      - "{{ ssh_key }}"
+      - -p
+      - "{{ ssh_port | string }}"
+
+  tasks:
+    - name: Проверить параметры локальной службы
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.user_uid == 0
+          - ansible_facts.service_mgr == 'systemd'
+          - ssh_host is string and ssh_host is match('^[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}$')
+          - ssh_user is string and ssh_user is match('^[a-zA-Z_][a-zA-Z0-9_.-]*$')
+          - ssh_key is string and ssh_key is match('^/[a-zA-Z0-9_./-]+$')
+          - (ssh_port | string) is match('^[1-9][0-9]{0,4}$') and (ssh_port | int) <= 65535
+          - (socks_port | string) is match('^[1-9][0-9]{3,4}$') and 1024 <= (socks_port | int) <= 65535
+        fail_msg: Нужны root на сервере Zabbix, systemd, адрес VPS, логин, абсолютный путь к ключу и корректные порты.
+
+    - name: Проверить файл приватного ключа без чтения содержимого в Ansible
+      ansible.builtin.stat:
+        path: "{{ ssh_key }}"
+        get_checksum: false
+        get_mime: false
+      register: key_file
+
+    - name: Проверить владельца и права доступа к ключу
+      ansible.builtin.assert:
+        that:
+          - key_file.stat.exists
+          - key_file.stat.isreg
+          - key_file.stat.uid == 0
+          - key_file.stat.mode in ['0400', '0600']
+        fail_msg: >-
+          Нужен существующий приватный ключ root с правами 0600 или 0400.
+          Укажите путь к нему. Playbook не создаёт и не распространяет ключи.
+
+    - name: Проверить наличие SSH, Python и curl
+      ansible.builtin.stat:
+        path: "{{ item }}"
+        follow: true
+        get_checksum: false
+      loop: [/usr/bin/ssh, /usr/bin/python3, /usr/bin/curl]
+      register: dependency
+      failed_when: not (dependency.stat.executable | default(false))
+
+    - name: Найти существующий unit
+      ansible.builtin.stat:
+        path: "{{ tunnel_file }}"
+        get_checksum: false
+      register: old_unit
+
+    - name: Проверить принадлежность существующего unit
+      when: old_unit.stat.exists
+      block:
+        - name: Прочитать конфигурацию службы
+          ansible.builtin.slurp:
+            src: "{{ tunnel_file }}"
+          register: previous
+
+        - name: Не заменять чужую службу
+          ansible.builtin.assert:
+            that:
+              - (previous.content | b64decode).startswith('# Managed by zabbix-ssh-proxy.yml')
+            fail_msg: "Уже существует сторонняя служба {{ tunnel_unit }}."
+
+    - name: Проверить, запущена ли наша служба
+      ansible.builtin.command:
+        argv: [systemctl, is-active, "{{ tunnel_unit }}"]
+      register: service_status
+      failed_when: false
+      changed_when: false
+      check_mode: false
+
+    - name: Убедиться, что выбранный порт свободен или уже принадлежит нашей службе
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: "{{ socks_port }}"
+        state: stopped
+        timeout: 2
+        msg: "Порт {{ socks_port }} занят. Выберите другой порт, чтобы сохранить текущее подключение."
+      when: >-
+        service_status.stdout != 'active' or not old_unit.stat.exists or
+        ('-D ' ~ local_bind ~ ' ') not in (previous.content | b64decode)
+      check_mode: false
+
+    - name: Проверить авторизацию ключом, проброс и Telegram через временный SOCKS5
+      ansible.builtin.command:
+        argv: "{{ ['/usr/bin/python3', '-c', probe_script, destination] + ssh_args }}"
+      vars:
+        probe_script: |
+          import socket
+          import subprocess
+          import sys
+          import time
+
+          with socket.socket() as sock:
+              sock.bind(('127.0.0.1', 0))
+              address = sock.getsockname()
+          endpoint = '%s:%d' % address
+          cmd = sys.argv[2:] + ['-D', endpoint, sys.argv[1]]
+          with subprocess.Popen(cmd, stdin=subprocess.DEVNULL) as tunnel:
+              try:
+                  deadline = time.monotonic() + 15
+                  while time.monotonic() < deadline:
+                      if tunnel.poll() is not None:
+                          sys.exit('SSH failed. Check the key, known_hosts and VPS access.')
+                      try:
+                          with socket.create_connection(address, timeout=0.3):
+                              break
+                      except OSError:
+                          time.sleep(0.2)
+                  else:
+                      sys.exit('Timeout waiting for the local SOCKS5 port.')
+                  status = subprocess.check_output([
+                      '/usr/bin/curl', '-q', '--noproxy', '', '--proxy', 'socks5h://' + endpoint,
+                      '--max-time', '15', '-sS', '-o', '/dev/null', '-w', '%{http_code}',
+                      'https://api.telegram.org/'
+                  ])
+                  if not status.startswith((b'2', b'3')):
+                      sys.exit('Unexpected Telegram HTTP status: ' + status.decode())
+              finally:
+                  if tunnel.poll() is None:
+                      tunnel.terminate()
+                      try:
+                          tunnel.wait(timeout=3)
+                      except subprocess.TimeoutExpired:
+                          tunnel.kill()
+      changed_when: false
+      check_mode: false
+
+    - name: Установить службу с автоматическим переподключением
+      ansible.builtin.copy:
+        dest: "{{ tunnel_file }}"
+        owner: root
+        group: root
+        mode: "0644"
+        backup: true
+        content: |
+          # Managed by zabbix-ssh-proxy.yml
+          [Unit]
+          Description=Local SSH SOCKS5 tunnel for Zabbix
+          Wants=network-online.target
+          After=network-online.target
+          StartLimitIntervalSec=0
+
+          [Service]
+          Type=simple
+          User=root
+          ExecStart={{ ssh_args | join(' ') }} -D {{ local_bind }} {{ destination }}
+          Restart=always
+          RestartSec=10s
+          TimeoutStopSec=10s
+          NoNewPrivileges=yes
+          PrivateTmp=yes
+          ProtectHome=read-only
+          ProtectSystem=strict
+
+          [Install]
+          WantedBy=multi-user.target
+      register: unit_config
+
+    - name: Включить службу при загрузке и проверить фактическое соединение
+      when: not ansible_check_mode
+      block:
+        - name: Применить настройки и запустить SSH в отдельном процессе
+          ansible.builtin.systemd:
+            name: "{{ tunnel_unit }}"
+            daemon_reload: true
+            enabled: true
+            state: "{{ 'restarted' if unit_config.changed else 'started' }}"
+
+        - name: Дождаться локального порта туннеля
+          ansible.builtin.wait_for:
+            host: 127.0.0.1
+            port: "{{ socks_port }}"
+            timeout: 35
+            msg: "Проверьте журнал службы через journalctl -u zabbix-ssh-proxy -n 40 --no-pager."
+
+        - name: Проверить HTTPS через службу без токена бота
+          ansible.builtin.command:
+            argv:
+              - /usr/bin/curl
+              - -q
+              - --noproxy
+              - ""
+              - --proxy
+              - "socks5h://{{ local_bind }}"
+              - --max-time
+              - "15"
+              - -sS
+              - -o
+              - /dev/null
+              - -w
+              - "%{http_code}"
+              - https://api.telegram.org/
+          register: telegram_check
+          changed_when: false
+          failed_when: telegram_check.rc != 0 or telegram_check.stdout is not match('^[23][0-9]{2}$')
+
+        - name: Показать параметр вебхука
+          ansible.builtin.debug:
+            msg: "Telegram HTTP {{ telegram_check.stdout }}. В Zabbix укажите http_proxy = socks5h://{{ local_bind }}"
