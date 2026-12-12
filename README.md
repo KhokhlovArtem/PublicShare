@@ -31,7 +31,7 @@ curl -fsSL https://raw.githubusercontent.com/KhokhlovArtem/PublicShare/main/boot
 curl -fsSL https://raw.githubusercontent.com/KhokhlovArtem/PublicShare/main/run-tool.py -o /tmp/run-tool.py && python3 /tmp/run-tool.py
 ```
 
-Введите имя файла из списка, включая расширение. Для автодополнения нажмите `Tab`. Для запуска нужны Python 3, `curl` и Ansible; они должны быть установлены на сервере.
+Нажимайте `Tab`, чтобы перебрать имена файлов, затем нажмите `Enter` для запуска. Можно ввести начало имени и нажать `Tab`. Например, `p` + `Tab` подставит `proxy.yml`. Для запуска нужны Python 3, `curl` и Ansible.
 
 Скрипт скачивает только выбранный playbook. Если он использует роли, шаблоны или другие файлы из репозитория, потребуется скачать репозиторий целиком.
 

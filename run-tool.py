@@ -59,9 +59,11 @@ try:
 
     readline.set_completer(complete)
     readline.set_completer_delims("")
-    readline.parse_and_bind("tab: complete")
+    readline.parse_and_bind("set show-all-if-ambiguous off")
+    readline.parse_and_bind("set menu-complete-display-prefix off")
+    readline.parse_and_bind("tab: menu-complete")
 
-    choice = input("\nВведите имя файла (Tab — автодополнение): ").strip()
+    choice = input("\nВведите имя файла (Tab — следующий вариант, Enter — запуск): ").strip()
 
     selected = next(
         (item for item in playbooks if item["name"] == choice),
