@@ -1,5 +1,5 @@
 ---
-# Local only. Uses an existing SSH key. No commands or file changes on the VPS.
+# Local only. Never installs the public key on the VPS.
 - name: Настроить постоянный SSH SOCKS5 на сервере Zabbix
   hosts: localhost
   connection: local
@@ -18,8 +18,8 @@
       default: "22"
       private: false
     - name: ssh_key
-      prompt: "Путь к существующему приватному ключу на сервере Zabbix"
-      default: "/root/.ssh/id_ed25519"
+      prompt: "Ключ на Zabbix (Enter — создать или использовать выделенный ключ)"
+      default: "/root/.ssh/zabbix_proxy_ed25519"
       private: false
     - name: socks_port
       prompt: "Локальный порт SOCKS5 на сервере Zabbix"
@@ -37,6 +37,7 @@
       - /dev/null
       - -NT
       - -oBatchMode=yes
+      - -oPreferredAuthentications=publickey
       - -oIdentitiesOnly=yes
       - -oIdentityAgent=none
       - -oStrictHostKeyChecking=yes
@@ -64,6 +65,65 @@
           - (socks_port | string) is match('^[1-9][0-9]{3,4}$') and 1024 <= (socks_port | int) <= 65535
         fail_msg: Нужны root на сервере Zabbix, systemd, адрес VPS, логин, абсолютный путь к ключу и корректные порты.
 
+    - name: Проверить наличие SSH, генератора ключей, Python и curl
+      ansible.builtin.stat:
+        path: "{{ item }}"
+        follow: true
+        get_checksum: false
+      loop: [/usr/bin/ssh, /usr/bin/ssh-keygen, /usr/bin/python3, /usr/bin/curl]
+      register: dependency
+      failed_when: not (dependency.stat.executable | default(false))
+
+    - name: Проверить наличие приватного ключа
+      ansible.builtin.stat:
+        path: "{{ ssh_key }}"
+        get_checksum: false
+        get_mime: false
+      register: initial_key
+
+    - name: Проверить наличие открытого ключа
+      ansible.builtin.stat:
+        path: "{{ ssh_key }}.pub"
+        get_checksum: false
+        get_mime: false
+      register: initial_pub
+
+    - name: Создать выделенную пару Ed25519 при первом запуске
+      when: not initial_key.stat.exists
+      block:
+        - name: Не затронуть чужой путь или сохранившийся открытый ключ
+          ansible.builtin.assert:
+            that:
+              - ssh_key == '/root/.ssh/zabbix_proxy_ed25519'
+              - not initial_pub.stat.exists
+            fail_msg: >-
+              Нет приватного ключа {{ ssh_key }}. Генерация разрешена только для стандартного
+              пути при отсутствии обоих файлов. Существующие ключи сохранены.
+
+        - name: Проверить каталог SSH
+          ansible.builtin.stat:
+            path: /root/.ssh
+          register: ssh_dir
+
+        - name: Создать каталог SSH при отсутствии
+          ansible.builtin.file:
+            path: /root/.ssh
+            state: directory
+            owner: root
+            group: root
+            mode: "0700"
+          when: not ssh_dir.stat.exists
+
+        - name: Сгенерировать ключ только на сервере Zabbix
+          ansible.builtin.command:
+            argv: [/usr/bin/ssh-keygen, -q, -t, ed25519, -N, "", -C, zabbix-ssh-proxy, -f, "{{ ssh_key }}"]
+            creates: "{{ ssh_key }}"
+          when: not ansible_check_mode
+
+        - name: Завершить пробный запуск до проверки несуществующего ключа
+          ansible.builtin.meta: end_play
+          when: ansible_check_mode
+
     - name: Проверить файл приватного ключа без чтения содержимого в Ansible
       ansible.builtin.stat:
         path: "{{ ssh_key }}"
@@ -78,18 +138,27 @@
           - key_file.stat.isreg
           - key_file.stat.uid == 0
           - key_file.stat.mode in ['0400', '0600']
-        fail_msg: >-
-          Нужен существующий приватный ключ root с правами 0600 или 0400.
-          Укажите путь к нему. Playbook не создаёт и не распространяет ключи.
+        fail_msg: Нужен обычный файл приватного ключа root с правами 0600 или 0400.
 
-    - name: Проверить наличие SSH, Python и curl
-      ansible.builtin.stat:
-        path: "{{ item }}"
-        follow: true
-        get_checksum: false
-      loop: [/usr/bin/ssh, /usr/bin/python3, /usr/bin/curl]
-      register: dependency
-      failed_when: not (dependency.stat.executable | default(false))
+    - name: Проверить ключ без пароля и получить только открытую часть
+      ansible.builtin.command:
+        argv: [/usr/bin/ssh-keygen, -y, -P, "", -f, "{{ ssh_key }}"]
+      register: public_key
+      changed_when: false
+      check_mode: false
+
+    - name: Восстановить недостающую открытую часть выделенного ключа
+      ansible.builtin.copy:
+        dest: "{{ ssh_key }}.pub"
+        content: |
+          {{ public_key.stdout }}
+        owner: root
+        group: root
+        mode: "0644"
+        force: false
+      when:
+        - ssh_key == '/root/.ssh/zabbix_proxy_ed25519'
+        - initial_key.stat.exists and not initial_pub.stat.exists
 
     - name: Найти существующий unit
       ansible.builtin.stat:
@@ -173,8 +242,48 @@
                           tunnel.wait(timeout=3)
                       except subprocess.TimeoutExpired:
                           tunnel.kill()
+      environment:
+        LC_ALL: C
+      register: probe
+      failed_when: false
       changed_when: false
       check_mode: false
+
+    - name: Показать ручной шаг только при отказе в авторизации
+      when: probe.rc != 0 and 'Permission denied (' in probe.stderr
+      block:
+        - name: Проверить открытый ключ перед выводом команды
+          ansible.builtin.slurp:
+            src: "{{ ssh_key }}.pub"
+          register: pub_file
+          no_log: true
+          failed_when: false
+
+        - name: Не предлагать копирование другого или отсутствующего ключа
+          ansible.builtin.assert:
+            that:
+              - pub_file.content is defined
+              - (pub_file.content | b64decode).splitlines() | length == 1
+              - (pub_file.content | b64decode).split()[:2] == public_key.stdout.split()[:2]
+            fail_msg: "Проверьте {{ ssh_key }}.pub. Файл отсутствует или не соответствует приватному ключу."
+
+        - name: Остановиться до ручной установки открытого ключа на VPS
+          ansible.builtin.debug:
+            msg:
+              - "VPS не принял ключ. Служба не изменена. Выполните на сервере Zabbix от root:"
+              - "ssh-copy-id -i {{ ssh_key }}.pub -p {{ ssh_port }} {{ destination }}"
+              - "Затем снова запустите zabbix-ssh-proxy.yml с теми же параметрами."
+
+        - name: Завершить первый этап без изменения службы
+          ansible.builtin.meta: end_play
+
+    - name: Остановиться при ошибке соединения, проверки хоста или Telegram
+      ansible.builtin.assert:
+        that:
+          - probe.rc == 0
+        fail_msg: >-
+          Служба не изменена. {{ probe.stderr }}
+          При первом подключении проверьте отпечаток VPS через ssh -p {{ ssh_port }} {{ destination }}.
 
     - name: Установить службу с автоматическим переподключением
       ansible.builtin.copy:
