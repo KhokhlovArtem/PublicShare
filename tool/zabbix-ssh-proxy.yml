@@ -249,8 +249,16 @@
       changed_when: false
       check_mode: false
 
-    - name: Показать ручной шаг только при отказе в авторизации
-      when: probe.rc != 0 and 'Permission denied (' in probe.stderr
+    - name: Подсказать ручной шаг при первом подключении или отказе в авторизации
+      vars:
+        unknown_host: >-
+          {{ 'No ED25519 host key is known for ' in probe.stderr and
+             'and you have requested strict checking.' in probe.stderr }}
+      when:
+        - probe.rc != 0
+        - "'REMOTE HOST IDENTIFICATION HAS CHANGED' not in probe.stderr"
+        - "'REVOKED HOST KEY' not in probe.stderr"
+        - unknown_host | bool or 'Permission denied (' in probe.stderr
       block:
         - name: Проверить открытый ключ перед выводом команды
           ansible.builtin.slurp:
@@ -267,11 +275,21 @@
               - (pub_file.content | b64decode).split()[:2] == public_key.stdout.split()[:2]
             fail_msg: "Проверьте {{ ssh_key }}.pub. Файл отсутствует или не соответствует приватному ключу."
 
-        - name: Остановиться до ручной установки открытого ключа на VPS
+        - name: Объяснить проверку отпечатка при первом подключении
           ansible.builtin.debug:
             msg:
-              - "VPS не принял ключ. Служба не изменена. Выполните на сервере Zabbix от root:"
-              - "ssh-copy-id -i {{ ssh_key }}.pub -p {{ ssh_port }} {{ destination }}"
+              - "SSH ещё не проверил ключ пользователя. Для root на Zabbix неизвестен ключ хоста VPS."
+              - "В доверенной консоли провайдера на VPS выполните ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub"
+              - "При запуске следующей команды на Zabbix ответьте yes только при совпадении отпечатка SHA256."
+          when: unknown_host | bool
+
+        - name: Показать команду для ручной установки открытого ключа на VPS
+          ansible.builtin.debug:
+            msg:
+              - "Служба не изменена. Выполните на сервере Zabbix от root:"
+              - >-
+                ssh-copy-id -F /dev/null -o StrictHostKeyChecking={{ 'ask' if unknown_host | bool else 'yes' }}
+                -o UserKnownHostsFile=/root/.ssh/known_hosts -i {{ ssh_key }}.pub -p {{ ssh_port }} {{ destination }}
               - "Затем снова запустите zabbix-ssh-proxy.yml с теми же параметрами."
 
         - name: Завершить первый этап без изменения службы
@@ -281,9 +299,7 @@
       ansible.builtin.assert:
         that:
           - probe.rc == 0
-        fail_msg: >-
-          Служба не изменена. {{ probe.stderr }}
-          При первом подключении проверьте отпечаток VPS через ssh -p {{ ssh_port }} {{ destination }}.
+        fail_msg: "Служба не изменена. {{ probe.stderr }}"
 
     - name: Установить службу с автоматическим переподключением
       ansible.builtin.copy:
